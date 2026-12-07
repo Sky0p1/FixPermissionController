@@ -1,68 +1,93 @@
 package com.example.module;
 
 import android.annotation.SuppressLint;
+import android.app.AndroidAppHelper;
+import android.app.AppOpsManager;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.util.Log;
 
 import androidx.annotation.NonNull;
+
+import java.lang.reflect.Method;
+import java.util.Collections;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 
-/**
- * This is the entry point class for the Xposed module.
- * Customization suggestions:
- * 1. Change the package name `com.example.module` to your own.
- * 2. Add your Hook logic in `onSystemServerStarting`, `onPackageLoaded`, or `onPackageReady`.
- */
 @SuppressLint({"PrivateApi", "BlockedPrivateApi"})
 public class MainModule extends XposedModule {
 
-    @Override
-    public void onSystemServerStarting(@NonNull SystemServerStartingParam param) {
-        // Add Hook logic for System Server here
-        // For example:
-        // try {
-        //     var classLoader = param.getClassLoader();
-        //     var clazz = classLoader.loadClass("com.android.server.wm.WindowManagerService");
-        //     var method = clazz.getDeclaredMethod("exampleMethod");
-        //     hook(method).intercept(new ExampleHooker());
-        // } catch (Throwable t) {
-        //     log(android.util.Log.ERROR, "MainModule", "Hook failed", t);
-        // }
-    }
-
-    @Override
-    public void onPackageLoaded(@NonNull PackageLoadedParam param) {
-        // Called when the default classloader is ready, before AppComponentFactory instantiation.
-        // Note: getClassLoader() is NOT available here. Use onPackageReady() for classloader access.
-        // if (param.getPackageName().equals("com.target.package")) {
-        //     // ...
-        // }
-    }
+    private static final String TAG = "FixPermController";
 
     @Override
     public void onPackageReady(@NonNull PackageReadyParam param) {
-        // Called after AppComponentFactory has created the app classloader.
-        // Use param.getClassLoader() here to load and hook target classes.
-        // if (param.getPackageName().equals("com.target.package")) {
-        //     var classLoader = param.getClassLoader();
-        //     // ...
-        // }
+        if (!"com.google.android.permissioncontroller".equals(param.getPackageName())) {
+            return;
+        }
+
+        ClassLoader classLoader = param.getClassLoader();
+
+        // Fix 1: Bridge 4-arg checkOpRawNoThrow (Android 16) -> 3-arg unsafeCheckOpRawNoThrow (Android 15)
+        try {
+            Class<?> appOpsCompat = classLoader.loadClass(
+                    "com.android.permissioncontroller.permission.compat.AppOpsManagerCompat"
+            );
+            Method checkOpMethod = appOpsCompat.getDeclaredMethod(
+                    "checkOpRawNoThrow",
+                    String.class, int.class, String.class, String.class
+            );
+            hook(checkOpMethod).intercept(new CheckOpHooker());
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Failed to hook checkOpRawNoThrow", t);
+        }
+
+        // Fix 2: Catch NameNotFoundException (e.g. android.permission.RANGING) in PermissionMapping
+        try {
+            Class<?> permMapping = classLoader.loadClass(
+                    "com.android.permissioncontroller.permission.utils.PermissionMapping"
+            );
+            for (Method m : permMapping.getDeclaredMethods()) {
+                if ("getPlatformPermissionsOfGroup".equals(m.getName())) {
+                    hook(m).intercept(new PermissionMappingHooker());
+                }
+            }
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Failed to hook PermissionMapping", t);
+        }
     }
 
-    /**
-     * This is a simple Hooker example using the OkHttp-style interceptor chain.
-     */
-    private static class ExampleHooker implements XposedInterface.Hooker {
+    private static class CheckOpHooker implements XposedInterface.Hooker {
         @Override
         public Object intercept(@NonNull XposedInterface.Chain chain) throws Throwable {
-            // Logic to execute before method execution
+            Object[] args = chain.getArgs().toArray();
+            String op = (String) args[0];
+            int uid = (int) args[1];
+            String pkg = (String) args[2];
 
-            // Call the next interceptor in the chain (or the original method)
-            Object result = chain.proceed();
+            Context ctx = AndroidAppHelper.currentApplication();
+            if (ctx != null) {
+                AppOpsManager appOps = (AppOpsManager) ctx.getSystemService(Context.APP_OPS_SERVICE);
+                if (appOps != null) {
+                    return appOps.unsafeCheckOpRawNoThrow(op, uid, pkg);
+                }
+            }
+            return AppOpsManager.MODE_ALLOWED;
+        }
+    }
 
-            // Logic to execute after method execution
-
-            return result;
+    private static class PermissionMappingHooker implements XposedInterface.Hooker {
+        @Override
+        public Object intercept(@NonNull XposedInterface.Chain chain) throws Throwable {
+            try {
+                return chain.proceed();
+            } catch (Throwable t) {
+                Throwable cause = t.getCause() != null ? t.getCause() : t;
+                if (cause instanceof PackageManager.NameNotFoundException || t instanceof PackageManager.NameNotFoundException) {
+                    return Collections.emptyList();
+                }
+                throw t;
+            }
         }
     }
 }
