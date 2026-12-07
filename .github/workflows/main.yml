@@ -10,8 +10,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+
+      - name: Clone libxposed-compat
+        run: rm -rf libxposed-compat && git clone --recursive https://github.com libxposed-compat
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
