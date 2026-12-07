@@ -17,4 +17,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "XposedModuleTemplate"
-
+include(":app")
