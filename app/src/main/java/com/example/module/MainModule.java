@@ -41,10 +41,10 @@ public class MainModule extends XposedModule {
                 }
             }
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Failed to hook checkOpRawNoThrow", t);
+            Log.e(TAG, "Failed to hook checkOpRawNoThrow", t);
         }
 
-        // Fix 2: Catch NameNotFoundException (e.g. android.permission.RANGING) in PermissionMapping
+        // Fix 2: Catch NameNotFoundException in PermissionMapping
         try {
             Class<?> permMapping = classLoader.loadClass(
                     "com.android.permissioncontroller.permission.utils.PermissionMapping"
@@ -55,7 +55,21 @@ public class MainModule extends XposedModule {
                 }
             }
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Failed to hook PermissionMapping", t);
+            Log.e(TAG, "Failed to hook PermissionMapping", t);
+        }
+
+        // Diagnostic: Log any exception thrown inside AppPermGroupUiInfoLiveData
+        try {
+            Class<?> uiInfoLiveData = classLoader.loadClass(
+                    "com.android.permissioncontroller.permission.data.AppPermGroupUiInfoLiveData"
+            );
+            for (Method m : uiInfoLiveData.getDeclaredMethods()) {
+                if ("getAppPermGroupUiInfo".equals(m.getName())) {
+                    hook(m).intercept(new DiagnosticHooker());
+                }
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to hook AppPermGroupUiInfoLiveData", t);
         }
     }
 
@@ -129,6 +143,18 @@ public class MainModule extends XposedModule {
                     return Collections.emptySet();
                 }
                 throw t;
+            }
+        }
+    }
+
+    private static class DiagnosticHooker implements XposedInterface.Hooker {
+        @Override
+        public Object intercept(@NonNull XposedInterface.Chain chain) throws Throwable {
+            try {
+                return chain.proceed();
+            } catch (Throwable t) {
+                Log.e(TAG, "Inner LiveData failure", t);
+                return null;
             }
         }
     }
