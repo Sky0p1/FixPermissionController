@@ -11,6 +11,8 @@ import androidx.annotation.NonNull;
 
 import java.lang.reflect.Method;
 import java.util.Collections;
+import java.util.List;
+import java.util.Set;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -49,7 +51,7 @@ public class MainModule extends XposedModule {
             );
             for (Method m : permMapping.getDeclaredMethods()) {
                 if ("getPlatformPermissionsOfGroup".equals(m.getName())) {
-                    hook(m).intercept(new PermissionMappingHooker());
+                    hook(m).intercept(new PermissionMappingHooker(m.getReturnType()));
                 }
             }
         } catch (Throwable t) {
@@ -105,6 +107,12 @@ public class MainModule extends XposedModule {
     }
 
     private static class PermissionMappingHooker implements XposedInterface.Hooker {
+        private final Class<?> returnType;
+
+        PermissionMappingHooker(Class<?> returnType) {
+            this.returnType = returnType;
+        }
+
         @Override
         public Object intercept(@NonNull XposedInterface.Chain chain) throws Throwable {
             try {
@@ -112,7 +120,13 @@ public class MainModule extends XposedModule {
             } catch (Throwable t) {
                 Throwable cause = t.getCause() != null ? t.getCause() : t;
                 if (cause instanceof PackageManager.NameNotFoundException || t instanceof PackageManager.NameNotFoundException) {
-                    return Collections.emptyList();
+                    if (Set.class.isAssignableFrom(returnType)) {
+                        return Collections.emptySet();
+                    }
+                    if (List.class.isAssignableFrom(returnType)) {
+                        return Collections.emptyList();
+                    }
+                    return Collections.emptySet();
                 }
                 throw t;
             }
