@@ -1,8 +1,8 @@
 package com.example.module;
 
 import android.annotation.SuppressLint;
-import android.app.AndroidAppHelper;
 import android.app.AppOpsManager;
+import android.app.Application;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.util.Log;
@@ -57,6 +57,16 @@ public class MainModule extends XposedModule {
         }
     }
 
+    private static Context getCurrentContext() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Application app = (Application) at.getMethod("currentApplication").invoke(null);
+            return app != null ? app.getApplicationContext() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static class CheckOpHooker implements XposedInterface.Hooker {
         @Override
         public Object intercept(@NonNull XposedInterface.Chain chain) throws Throwable {
@@ -65,7 +75,7 @@ public class MainModule extends XposedModule {
             int uid = (int) args[1];
             String pkg = (String) args[2];
 
-            Context ctx = AndroidAppHelper.currentApplication();
+            Context ctx = getCurrentContext();
             if (ctx != null) {
                 AppOpsManager appOps = (AppOpsManager) ctx.getSystemService(Context.APP_OPS_SERVICE);
                 if (appOps != null) {
