@@ -28,16 +28,16 @@ public class MainModule extends XposedModule {
 
         ClassLoader classLoader = param.getClassLoader();
 
-        // Fix 1: Bridge 4-arg checkOpRawNoThrow (Android 16) -> 3-arg unsafeCheckOpRawNoThrow (Android 15)
+        // Fix 1: Hook ALL overloads of AppOpsManagerCompat.checkOpRawNoThrow
         try {
             Class<?> appOpsCompat = classLoader.loadClass(
                     "com.android.permissioncontroller.permission.compat.AppOpsManagerCompat"
             );
-            Method checkOpMethod = appOpsCompat.getDeclaredMethod(
-                    "checkOpRawNoThrow",
-                    String.class, int.class, String.class, String.class
-            );
-            hook(checkOpMethod).intercept(new CheckOpHooker());
+            for (Method m : appOpsCompat.getDeclaredMethods()) {
+                if ("checkOpRawNoThrow".equals(m.getName())) {
+                    hook(m).intercept(new CheckOpHooker());
+                }
+            }
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Failed to hook checkOpRawNoThrow", t);
         }
@@ -71,12 +71,30 @@ public class MainModule extends XposedModule {
         @Override
         public Object intercept(@NonNull XposedInterface.Chain chain) throws Throwable {
             Object[] args = chain.getArgs().toArray();
-            String op = (String) args[0];
-            int uid = (int) args[1];
-            String pkg = (String) args[2];
+            Context ctx = null;
+            String op = null;
+            int uid = -1;
+            String pkg = null;
 
-            Context ctx = getCurrentContext();
-            if (ctx != null) {
+            for (Object arg : args) {
+                if (arg instanceof Context && ctx == null) {
+                    ctx = (Context) arg;
+                } else if (arg instanceof Integer && uid == -1) {
+                    uid = (Integer) arg;
+                } else if (arg instanceof String) {
+                    if (op == null) {
+                        op = (String) arg;
+                    } else if (pkg == null) {
+                        pkg = (String) arg;
+                    }
+                }
+            }
+
+            if (ctx == null) {
+                ctx = getCurrentContext();
+            }
+
+            if (ctx != null && op != null && pkg != null) {
                 AppOpsManager appOps = (AppOpsManager) ctx.getSystemService(Context.APP_OPS_SERVICE);
                 if (appOps != null) {
                     return appOps.unsafeCheckOpRawNoThrow(op, uid, pkg);
