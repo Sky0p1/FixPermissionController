@@ -13,6 +13,7 @@ import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -21,6 +22,7 @@ import io.github.libxposed.api.XposedModule;
 public class MainModule extends XposedModule {
 
     private static final String TAG = "FixPermController";
+    private final AtomicBoolean hooked = new AtomicBoolean(false);
 
     @Override
     public void onPackageReady(@NonNull PackageReadyParam param) {
@@ -28,48 +30,65 @@ public class MainModule extends XposedModule {
             return;
         }
 
-        ClassLoader classLoader = param.getClassLoader();
+        // Try immediately in case real ClassLoader is already populated
+        tryInstallHooks(param.getClassLoader());
 
-        // Fix 1: Hook ALL overloads of AppOpsManagerCompat.checkOpRawNoThrow
+        // Also hook Application.attach(Context) so we catch the real PathClassLoader after resources-only ClassLoader
+        if (!hooked.get()) {
+            try {
+                Method attach = Application.class.getDeclaredMethod("attach", Context.class);
+                hook(attach).intercept(chain -> {
+                    Object res = chain.proceed();
+                    try {
+                        Context ctx = (Context) chain.getArgs().get(0);
+                        if (ctx != null) {
+                            tryInstallHooks(ctx.getClassLoader());
+                        }
+                    } catch (Throwable t) {
+                        Log.e(TAG, "Error in Application.attach hook", t);
+                    }
+                    return res;
+                });
+            } catch (Throwable t) {
+                Log.e(TAG, "Failed to hook Application.attach", t);
+            }
+        }
+    }
+
+    private void tryInstallHooks(ClassLoader classLoader) {
+        if (classLoader == null || hooked.get()) {
+            return;
+        }
+
         try {
             Class<?> appOpsCompat = classLoader.loadClass(
                     "com.android.permissioncontroller.permission.compat.AppOpsManagerCompat"
             );
+            // If we reached here, this is the REAL ClassLoader!
+            if (!hooked.compareAndSet(false, true)) {
+                return;
+            }
+
             for (Method m : appOpsCompat.getDeclaredMethods()) {
                 if ("checkOpRawNoThrow".equals(m.getName())) {
                     hook(m).intercept(new CheckOpHooker());
+                    Log.i(TAG, "Hooked checkOpRawNoThrow: " + m);
                 }
             }
-        } catch (Throwable t) {
-            Log.e(TAG, "Failed to hook checkOpRawNoThrow", t);
-        }
 
-        // Fix 2: Catch NameNotFoundException in PermissionMapping
-        try {
             Class<?> permMapping = classLoader.loadClass(
                     "com.android.permissioncontroller.permission.utils.PermissionMapping"
             );
             for (Method m : permMapping.getDeclaredMethods()) {
                 if ("getPlatformPermissionsOfGroup".equals(m.getName())) {
                     hook(m).intercept(new PermissionMappingHooker(m.getReturnType()));
+                    Log.i(TAG, "Hooked getPlatformPermissionsOfGroup: " + m);
                 }
             }
+        } catch (ClassNotFoundException ignored) {
+            // Resources-only ClassLoader with empty DexPathList; wait for Application.attach
         } catch (Throwable t) {
-            Log.e(TAG, "Failed to hook PermissionMapping", t);
-        }
-
-        // Diagnostic: Log any exception thrown inside AppPermGroupUiInfoLiveData
-        try {
-            Class<?> uiInfoLiveData = classLoader.loadClass(
-                    "com.android.permissioncontroller.permission.data.AppPermGroupUiInfoLiveData"
-            );
-            for (Method m : uiInfoLiveData.getDeclaredMethods()) {
-                if ("getAppPermGroupUiInfo".equals(m.getName())) {
-                    hook(m).intercept(new DiagnosticHooker());
-                }
-            }
-        } catch (Throwable t) {
-            Log.e(TAG, "Failed to hook AppPermGroupUiInfoLiveData", t);
+            Log.e(TAG, "Hook installation error", t);
         }
     }
 
@@ -143,18 +162,6 @@ public class MainModule extends XposedModule {
                     return Collections.emptySet();
                 }
                 throw t;
-            }
-        }
-    }
-
-    private static class DiagnosticHooker implements XposedInterface.Hooker {
-        @Override
-        public Object intercept(@NonNull XposedInterface.Chain chain) throws Throwable {
-            try {
-                return chain.proceed();
-            } catch (Throwable t) {
-                Log.e(TAG, "Inner LiveData failure", t);
-                return null;
             }
         }
     }
