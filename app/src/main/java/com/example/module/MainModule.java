@@ -1,10 +1,12 @@
 package com.example.module;
 
 import android.annotation.SuppressLint;
+import android.app.Activity;
 import android.app.AppOpsManager;
 import android.app.Application;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.os.Bundle;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -30,27 +32,26 @@ public class MainModule extends XposedModule {
             return;
         }
 
-        // Try immediately in case real ClassLoader is already populated
+        // 1. Try immediately in case real ClassLoader is already populated
         tryInstallHooks(param.getClassLoader());
 
-        // Also hook Application.attach(Context) so we catch the real PathClassLoader after resources-only ClassLoader
+        // 2. Hook Activity.onCreate(Bundle) - guaranteed to run with the Activity's real PathClassLoader!
         if (!hooked.get()) {
             try {
-                Method attach = Application.class.getDeclaredMethod("attach", Context.class);
-                hook(attach).intercept(chain -> {
-                    Object res = chain.proceed();
+                Method onCreate = Activity.class.getDeclaredMethod("onCreate", Bundle.class);
+                hook(onCreate).intercept(chain -> {
                     try {
-                        Context ctx = (Context) chain.getArgs().get(0);
-                        if (ctx != null) {
-                            tryInstallHooks(ctx.getClassLoader());
+                        Object self = chain.getThisObject();
+                        if (self instanceof Activity) {
+                            tryInstallHooks(((Activity) self).getClassLoader());
                         }
                     } catch (Throwable t) {
-                        Log.e(TAG, "Error in Application.attach hook", t);
+                        Log.e(TAG, "Error in Activity.onCreate hook", t);
                     }
-                    return res;
+                    return chain.proceed();
                 });
             } catch (Throwable t) {
-                Log.e(TAG, "Failed to hook Application.attach", t);
+                Log.e(TAG, "Failed to hook Activity.onCreate", t);
             }
         }
     }
@@ -64,7 +65,6 @@ public class MainModule extends XposedModule {
             Class<?> appOpsCompat = classLoader.loadClass(
                     "com.android.permissioncontroller.permission.compat.AppOpsManagerCompat"
             );
-            // If we reached here, this is the REAL ClassLoader!
             if (!hooked.compareAndSet(false, true)) {
                 return;
             }
@@ -72,7 +72,7 @@ public class MainModule extends XposedModule {
             for (Method m : appOpsCompat.getDeclaredMethods()) {
                 if ("checkOpRawNoThrow".equals(m.getName())) {
                     hook(m).intercept(new CheckOpHooker());
-                    Log.i(TAG, "Hooked checkOpRawNoThrow: " + m);
+                    Log.i(TAG, "SUCCESS hooked checkOpRawNoThrow: " + m);
                 }
             }
 
@@ -82,11 +82,11 @@ public class MainModule extends XposedModule {
             for (Method m : permMapping.getDeclaredMethods()) {
                 if ("getPlatformPermissionsOfGroup".equals(m.getName())) {
                     hook(m).intercept(new PermissionMappingHooker(m.getReturnType()));
-                    Log.i(TAG, "Hooked getPlatformPermissionsOfGroup: " + m);
+                    Log.i(TAG, "SUCCESS hooked getPlatformPermissionsOfGroup: " + m);
                 }
             }
         } catch (ClassNotFoundException ignored) {
-            // Resources-only ClassLoader with empty DexPathList; wait for Application.attach
+            // Resources-only ClassLoader with empty DexPathList; wait for Activity.onCreate
         } catch (Throwable t) {
             Log.e(TAG, "Hook installation error", t);
         }
