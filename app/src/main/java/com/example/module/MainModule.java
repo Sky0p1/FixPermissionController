@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import dalvik.system.BaseDexClassLoader;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 
@@ -23,6 +24,7 @@ public class MainModule extends XposedModule {
 
     private static final String TAG = "FixPermController";
     private final AtomicBoolean hooked = new AtomicBoolean(false);
+    private static final ThreadLocal<Boolean> IN_HOOK = ThreadLocal.withInitial(() -> false);
 
     @Override
     public void onPackageLoaded(@NonNull PackageLoadedParam param) {
@@ -31,22 +33,26 @@ public class MainModule extends XposedModule {
         }
         log(Log.INFO, TAG, "onPackageLoaded fired for PermissionController");
 
-        // Hook ClassLoader.loadClass(String) so we catch AppOpsManagerCompat the instant it loads!
         try {
-            Method loadClass = ClassLoader.class.getDeclaredMethod("loadClass", String.class);
-            hook(loadClass).intercept(chain -> {
+            Method findClass = BaseDexClassLoader.class.getDeclaredMethod("findClass", String.class);
+            hook(findClass).intercept(chain -> {
                 Object result = chain.proceed();
-                if (!hooked.get() && result instanceof Class<?>) {
+                if (!hooked.get() && !Boolean.TRUE.equals(IN_HOOK.get()) && result instanceof Class<?>) {
                     Class<?> cls = (Class<?>) result;
                     String name = cls.getName();
                     if ("com.android.permissioncontroller.permission.compat.AppOpsManagerCompat".equals(name)) {
-                        tryInstallHooks(cls.getClassLoader());
+                        IN_HOOK.set(true);
+                        try {
+                            tryInstallHooks(cls.getClassLoader());
+                        } finally {
+                            IN_HOOK.set(false);
+                        }
                     }
                 }
                 return result;
             });
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Failed to hook ClassLoader.loadClass", t);
+            log(Log.ERROR, TAG, "Failed to hook BaseDexClassLoader.findClass", t);
         }
     }
 
@@ -55,7 +61,14 @@ public class MainModule extends XposedModule {
         if (!"com.google.android.permissioncontroller".equals(param.getPackageName())) {
             return;
         }
-        tryInstallHooks(param.getClassLoader());
+        if (!Boolean.TRUE.equals(IN_HOOK.get())) {
+            IN_HOOK.set(true);
+            try {
+                tryInstallHooks(param.getClassLoader());
+            } finally {
+                IN_HOOK.set(false);
+            }
+        }
     }
 
     private void tryInstallHooks(ClassLoader classLoader) {
