@@ -1,12 +1,10 @@
 package com.example.module;
 
 import android.annotation.SuppressLint;
-import android.app.Activity;
 import android.app.AppOpsManager;
 import android.app.Application;
 import android.content.Context;
 import android.content.pm.PackageManager;
-import android.os.Bundle;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -27,33 +25,37 @@ public class MainModule extends XposedModule {
     private final AtomicBoolean hooked = new AtomicBoolean(false);
 
     @Override
+    public void onPackageLoaded(@NonNull PackageLoadedParam param) {
+        if (!"com.google.android.permissioncontroller".equals(param.getPackageName())) {
+            return;
+        }
+        log(Log.INFO, TAG, "onPackageLoaded fired for PermissionController");
+
+        // Hook ClassLoader.loadClass(String) so we catch AppOpsManagerCompat the instant it loads!
+        try {
+            Method loadClass = ClassLoader.class.getDeclaredMethod("loadClass", String.class);
+            hook(loadClass).intercept(chain -> {
+                Object result = chain.proceed();
+                if (!hooked.get() && result instanceof Class<?>) {
+                    Class<?> cls = (Class<?>) result;
+                    String name = cls.getName();
+                    if ("com.android.permissioncontroller.permission.compat.AppOpsManagerCompat".equals(name)) {
+                        tryInstallHooks(cls.getClassLoader());
+                    }
+                }
+                return result;
+            });
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Failed to hook ClassLoader.loadClass", t);
+        }
+    }
+
+    @Override
     public void onPackageReady(@NonNull PackageReadyParam param) {
         if (!"com.google.android.permissioncontroller".equals(param.getPackageName())) {
             return;
         }
-
-        // 1. Try immediately in case real ClassLoader is already populated
         tryInstallHooks(param.getClassLoader());
-
-        // 2. Hook Activity.onCreate(Bundle) - guaranteed to run with the Activity's real PathClassLoader!
-        if (!hooked.get()) {
-            try {
-                Method onCreate = Activity.class.getDeclaredMethod("onCreate", Bundle.class);
-                hook(onCreate).intercept(chain -> {
-                    try {
-                        Object self = chain.getThisObject();
-                        if (self instanceof Activity) {
-                            tryInstallHooks(((Activity) self).getClassLoader());
-                        }
-                    } catch (Throwable t) {
-                        Log.e(TAG, "Error in Activity.onCreate hook", t);
-                    }
-                    return chain.proceed();
-                });
-            } catch (Throwable t) {
-                Log.e(TAG, "Failed to hook Activity.onCreate", t);
-            }
-        }
     }
 
     private void tryInstallHooks(ClassLoader classLoader) {
@@ -72,7 +74,7 @@ public class MainModule extends XposedModule {
             for (Method m : appOpsCompat.getDeclaredMethods()) {
                 if ("checkOpRawNoThrow".equals(m.getName())) {
                     hook(m).intercept(new CheckOpHooker());
-                    Log.i(TAG, "SUCCESS hooked checkOpRawNoThrow: " + m);
+                    log(Log.INFO, TAG, "SUCCESS hooked checkOpRawNoThrow: " + m);
                 }
             }
 
@@ -82,13 +84,12 @@ public class MainModule extends XposedModule {
             for (Method m : permMapping.getDeclaredMethods()) {
                 if ("getPlatformPermissionsOfGroup".equals(m.getName())) {
                     hook(m).intercept(new PermissionMappingHooker(m.getReturnType()));
-                    Log.i(TAG, "SUCCESS hooked getPlatformPermissionsOfGroup: " + m);
+                    log(Log.INFO, TAG, "SUCCESS hooked getPlatformPermissionsOfGroup: " + m);
                 }
             }
         } catch (ClassNotFoundException ignored) {
-            // Resources-only ClassLoader with empty DexPathList; wait for Activity.onCreate
         } catch (Throwable t) {
-            Log.e(TAG, "Hook installation error", t);
+            log(Log.ERROR, TAG, "Hook installation error", t);
         }
     }
 
