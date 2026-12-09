@@ -5,6 +5,7 @@ import android.app.AppOpsManager;
 import android.app.Application;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.content.pm.PermissionInfo;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -23,7 +24,8 @@ import io.github.libxposed.api.XposedModule;
 public class MainModule extends XposedModule {
 
     private static final String TAG = "FixPermController";
-    private final AtomicBoolean hooked = new AtomicBoolean(false);
+    private final AtomicBoolean hookedAppOps = new AtomicBoolean(false);
+    private final AtomicBoolean hookedMapping = new AtomicBoolean(false);
     private static final ThreadLocal<Boolean> IN_HOOK = ThreadLocal.withInitial(() -> false);
 
     @Override
@@ -33,14 +35,42 @@ public class MainModule extends XposedModule {
         }
         log(Log.INFO, TAG, "onPackageLoaded fired for PermissionController");
 
+        // 1. Hook ApplicationPackageManager.getPermissionInfo directly (framework class - always available!)
+        try {
+            Class<?> appPm = Class.forName("android.app.ApplicationPackageManager");
+            Method getPermInfo = appPm.getDeclaredMethod("getPermissionInfo", String.class, int.class);
+            hook(getPermInfo).intercept(chain -> {
+                try {
+                    return chain.proceed();
+                } catch (Throwable t) {
+                    Throwable cause = t.getCause() != null ? t.getCause() : t;
+                    if (cause instanceof PackageManager.NameNotFoundException || t instanceof PackageManager.NameNotFoundException) {
+                        String permName = (String) chain.getArgs().get(0);
+                        log(Log.WARN, TAG, "Bypassed missing Android 16 permission: " + permName);
+                        PermissionInfo info = new PermissionInfo();
+                        info.name = permName;
+                        info.packageName = "android";
+                        info.protectionLevel = PermissionInfo.PROTECTION_NORMAL;
+                        return info;
+                    }
+                    throw t;
+                }
+            });
+            log(Log.INFO, TAG, "SUCCESS hooked ApplicationPackageManager.getPermissionInfo");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Failed to hook getPermissionInfo", t);
+        }
+
+        // 2. Hook BaseDexClassLoader.findClass to catch AppOpsManagerCompat & PermissionMapping as each loads
         try {
             Method findClass = BaseDexClassLoader.class.getDeclaredMethod("findClass", String.class);
             hook(findClass).intercept(chain -> {
                 Object result = chain.proceed();
-                if (!hooked.get() && !Boolean.TRUE.equals(IN_HOOK.get()) && result instanceof Class<?>) {
+                if (!Boolean.TRUE.equals(IN_HOOK.get()) && result instanceof Class<?>) {
                     Class<?> cls = (Class<?>) result;
                     String name = cls.getName();
-                    if ("com.android.permissioncontroller.permission.compat.AppOpsManagerCompat".equals(name)) {
+                    if ("com.android.permissioncontroller.permission.compat.AppOpsManagerCompat".equals(name)
+                            || "com.android.permissioncontroller.permission.utils.PermissionMapping".equals(name)) {
                         IN_HOOK.set(true);
                         try {
                             tryInstallHooks(cls.getClassLoader());
@@ -72,37 +102,46 @@ public class MainModule extends XposedModule {
     }
 
     private void tryInstallHooks(ClassLoader classLoader) {
-        if (classLoader == null || hooked.get()) {
+        if (classLoader == null) {
             return;
         }
 
-        try {
-            Class<?> appOpsCompat = classLoader.loadClass(
-                    "com.android.permissioncontroller.permission.compat.AppOpsManagerCompat"
-            );
-            if (!hooked.compareAndSet(false, true)) {
-                return;
-            }
-
-            for (Method m : appOpsCompat.getDeclaredMethods()) {
-                if ("checkOpRawNoThrow".equals(m.getName())) {
-                    hook(m).intercept(new CheckOpHooker());
-                    log(Log.INFO, TAG, "SUCCESS hooked checkOpRawNoThrow: " + m);
+        if (!hookedAppOps.get()) {
+            try {
+                Class<?> appOpsCompat = classLoader.loadClass(
+                        "com.android.permissioncontroller.permission.compat.AppOpsManagerCompat"
+                );
+                if (hookedAppOps.compareAndSet(false, true)) {
+                    for (Method m : appOpsCompat.getDeclaredMethods()) {
+                        if ("checkOpRawNoThrow".equals(m.getName())) {
+                            hook(m).intercept(new CheckOpHooker());
+                            log(Log.INFO, TAG, "SUCCESS hooked checkOpRawNoThrow: " + m);
+                        }
+                    }
                 }
+            } catch (ClassNotFoundException ignored) {
+            } catch (Throwable t) {
+                log(Log.ERROR, TAG, "AppOps hook error", t);
             }
+        }
 
-            Class<?> permMapping = classLoader.loadClass(
-                    "com.android.permissioncontroller.permission.utils.PermissionMapping"
-            );
-            for (Method m : permMapping.getDeclaredMethods()) {
-                if ("getPlatformPermissionsOfGroup".equals(m.getName())) {
-                    hook(m).intercept(new PermissionMappingHooker(m.getReturnType()));
-                    log(Log.INFO, TAG, "SUCCESS hooked getPlatformPermissionsOfGroup: " + m);
+        if (!hookedMapping.get()) {
+            try {
+                Class<?> permMapping = classLoader.loadClass(
+                        "com.android.permissioncontroller.permission.utils.PermissionMapping"
+                );
+                if (hookedMapping.compareAndSet(false, true)) {
+                    for (Method m : permMapping.getDeclaredMethods()) {
+                        if ("getPlatformPermissionsOfGroup".equals(m.getName())) {
+                            hook(m).intercept(new PermissionMappingHooker(m.getReturnType()));
+                            log(Log.INFO, TAG, "SUCCESS hooked getPlatformPermissionsOfGroup: " + m);
+                        }
+                    }
                 }
+            } catch (ClassNotFoundException ignored) {
+            } catch (Throwable t) {
+                log(Log.ERROR, TAG, "PermissionMapping hook error", t);
             }
-        } catch (ClassNotFoundException ignored) {
-        } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Hook installation error", t);
         }
     }
 
